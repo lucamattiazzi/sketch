@@ -4,23 +4,32 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  applyCoopOps,
+  summarizeScene,
+  type CoopOp,
+} from '../shared/dsl.js';
+import {
+  extractTextSummary,
   mergeElements,
   type BinaryFileRecord,
   type ClientWsMessage,
   type NetworkUrl,
   type ServerWsMessage,
   type SessionInfo,
+  type SessionMode,
   type SubmitPayload,
   type SyncElement,
 } from '../shared/protocol.js';
 import { getShareableNetworkUrls } from './network.js';
-import { saveSketchResult, type SavedSketchResult } from './storage.js';
+import { DEFAULT_OUTPUT_DIR, saveSketchResult, type SavedSketchResult } from './storage.js';
 
 export type SketchSessionOutcome =
   | { status: 'submitted'; result: SavedSketchResult }
-  | { status: 'cancelled' };
+  | { status: 'cancelled' }
+  | { status: 'closed' };
 
 export interface SketchServerOptions {
+  mode?: SessionMode;
   port?: number;
   host?: string;
   title?: string;
@@ -123,14 +132,21 @@ function listenWithFallback(
 export async function startSketchServer(
   options: SketchServerOptions = {},
 ): Promise<RunningSketchServer> {
+  const mode: SessionMode = options.mode ?? 'oneshot';
   const host = options.host ?? '0.0.0.0';
   const preferredPort = options.port ?? 4343;
   const webDistDir = options.webDistDir ?? defaultWebDistDir();
+  const outputDir = options.outputDir ?? DEFAULT_OUTPUT_DIR;
 
   let elements: SyncElement[] = [...(options.initialElements ?? [])];
   const files: BinaryFileRecord = { ...(options.initialFiles ?? {}) };
   let note = '';
   let settled = false;
+
+  const pendingExports = new Map<
+    string,
+    { resolve: (pngDataUrl: string | null) => void; timer: NodeJS.Timeout }
+  >();
 
   let resolveOutcome!: (outcome: SketchSessionOutcome) => void;
   const outcomePromise = new Promise<SketchSessionOutcome>((resolve) => {
@@ -158,6 +174,23 @@ export async function startSketchServer(
     }
   };
 
+  const requestPngFromBrowser = (): Promise<string | null> => {
+    const openClients = Array.from(clients).filter((ws) => ws.readyState === WebSocket.OPEN);
+    if (openClients.length === 0) return Promise.resolve(null);
+
+    const requestId = `exp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingExports.delete(requestId);
+        resolve(null);
+      }, 5000);
+
+      pendingExports.set(requestId, { resolve, timer });
+      const msg: ServerWsMessage = { type: 'export:request', requestId };
+      openClients[0]!.send(JSON.stringify(msg));
+    });
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
       const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -165,12 +198,111 @@ export async function startSketchServer(
 
       if (req.method === 'GET' && pathname === '/api/info') {
         const info: SessionInfo = {
+          mode,
           title: options.title,
           localUrl,
           networkUrls,
           clientCount: clients.size,
         };
         sendJson(res, 200, info);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/state') {
+        sendJson(res, 200, {
+          mode,
+          title: options.title,
+          note,
+          clientCount: clients.size,
+          textLabels: extractTextSummary(elements),
+          summary: summarizeScene(elements),
+          localUrl,
+          networkUrls: networkUrls.map(({ label, url }) => ({ label, url })),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/snapshot') {
+        const pngDataUrl = await requestPngFromBrowser();
+        if (pngDataUrl) {
+          const saved = await saveSketchResult({
+            pngDataUrl,
+            elements,
+            files,
+            note,
+            outputDir,
+          });
+          sendJson(res, 200, {
+            ...saved,
+            summary: summarizeScene(elements),
+            clientCount: clients.size,
+          });
+          return;
+        }
+
+        // Fallback when no browser client is connected: still save .excalidraw + summary
+        await fs.mkdir(outputDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const excalidrawPath = path.join(outputDir, `sketch-${stamp}.excalidraw`);
+        await fs.writeFile(
+          excalidrawPath,
+          JSON.stringify(
+            {
+              type: 'excalidraw',
+              version: 2,
+              source: 'harness-input',
+              elements,
+              appState: { viewBackgroundColor: '#ffffff' },
+              files,
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        sendJson(res, 200, {
+          pngPath: null,
+          excalidrawPath,
+          note,
+          textLabels: extractTextSummary(elements),
+          summary: summarizeScene(elements),
+          clientCount: clients.size,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mutate') {
+        const body = await readJsonBody<{ ops?: CoopOp[]; note?: string }>(req);
+        const ops = Array.isArray(body.ops) ? body.ops : [];
+        const applied = applyCoopOps(elements, ops);
+        elements = applied.elements;
+
+        if (applied.changedElements.length > 0) {
+          broadcast({
+            type: 'scene:update',
+            senderId: 'agent',
+            elements: applied.changedElements,
+          });
+        }
+
+        if (typeof body.note === 'string' && body.note !== note) {
+          note = body.note;
+          broadcast({ type: 'note:update', senderId: 'agent', note });
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          appliedCount: ops.length,
+          createdIds: applied.createdIds,
+          summary: summarizeScene(elements),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/close') {
+        broadcast({ type: 'session:done', status: 'closed' });
+        sendJson(res, 200, { ok: true });
+        settle({ status: 'closed' });
         return;
       }
 
@@ -293,6 +425,13 @@ export async function startSketchServer(
             note = msg.note;
             broadcast({ type: 'note:update', senderId: msg.clientId, note }, ws);
           }
+        } else if (msg.type === 'export:response' && typeof msg.requestId === 'string') {
+          const pending = pendingExports.get(msg.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingExports.delete(msg.requestId);
+            pending.resolve(msg.pngDataUrl);
+          }
         }
       } catch {
         // Ignore malformed messages from peers
@@ -310,6 +449,11 @@ export async function startSketchServer(
   networkUrls = await getShareableNetworkUrls(port);
 
   const close = async () => {
+    for (const pending of pendingExports.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(null);
+    }
+    pendingExports.clear();
     for (const ws of clients) {
       ws.close();
     }

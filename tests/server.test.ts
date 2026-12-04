@@ -97,4 +97,68 @@ describe('sketch server live sync & submit', () => {
     mac.close();
     ipad.close();
   });
+
+  it('supports coop mode: agent mutates live to browser and requests PNG snapshot over WS', async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-input-coop-'));
+    running = await startSketchServer({
+      mode: 'coop',
+      port: 0,
+      host: '127.0.0.1',
+      title: 'Co-op test',
+      outputDir: tempDir,
+    });
+
+    const browser = new WebSocket(`ws://127.0.0.1:${running.port}/ws`);
+    await nextMessage(browser, (m) => m.type === 'scene:init');
+
+    // Browser listens for agent mutations and export requests
+    const receivedMutation = nextMessage(browser, (m) => m.type === 'scene:update');
+
+    const mutateRes = await fetch(`${running.localUrl}/api/mutate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ops: [
+          { op: 'addBox', id: 'svc', label: 'Auth Service', x: 100, y: 100 },
+        ],
+      }),
+    });
+    expect(mutateRes.status).toBe(200);
+    const mutateJson = (await mutateRes.json()) as {
+      ok: boolean;
+      createdIds: string[];
+      summary: { boxes: Array<{ id: string; label: string }> };
+    };
+    expect(mutateJson.ok).toBe(true);
+    expect(mutateJson.createdIds).toEqual(['svc']);
+    expect(mutateJson.summary.boxes[0]?.label).toBe('Auth Service');
+
+    const wsUpdate = await receivedMutation;
+    expect(wsUpdate.type).toBe('scene:update');
+
+    // Handle export:request from server when /api/snapshot is called
+    browser.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as ServerWsMessage;
+      if (msg.type === 'export:request') {
+        browser.send(
+          JSON.stringify({
+            type: 'export:response',
+            requestId: msg.requestId,
+            pngDataUrl: ONE_BY_ONE_PNG,
+          }),
+        );
+      }
+    });
+
+    const snapRes = await fetch(`${running.localUrl}/api/snapshot`, { method: 'POST' });
+    expect(snapRes.status).toBe(200);
+    const snapJson = (await snapRes.json()) as {
+      pngPath: string;
+      summary: { boxes: Array<{ id: string; label: string }> };
+    };
+    expect(snapJson.pngPath).toMatch(/\.png$/);
+    expect(snapJson.summary.boxes[0]?.label).toBe('Auth Service');
+
+    browser.close();
+  });
 });

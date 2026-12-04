@@ -18,7 +18,10 @@ export interface NetworkUrl {
   qrSvg: string;
 }
 
+export type SessionMode = 'oneshot' | 'coop';
+
 export interface SessionInfo {
+  mode: SessionMode;
   title?: string;
   localUrl: string;
   networkUrls: NetworkUrl[];
@@ -43,6 +46,12 @@ export type ClientWsMessage =
       type: 'note:update';
       clientId: string;
       note: string;
+    }
+  | {
+      type: 'export:response';
+      requestId: string;
+      pngDataUrl: string | null;
+      error?: string;
     };
 
 export type ServerWsMessage =
@@ -69,8 +78,12 @@ export type ServerWsMessage =
       clientCount: number;
     }
   | {
+      type: 'export:request';
+      requestId: string;
+    }
+  | {
       type: 'session:done';
-      status: 'submitted' | 'cancelled';
+      status: 'submitted' | 'cancelled' | 'closed';
     };
 
 /**

@@ -70,7 +70,8 @@ export function App() {
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [doneStatus, setDoneStatus] = useState<'submitted' | 'cancelled' | null>(null);
+  const [doneStatus, setDoneStatus] = useState<'submitted' | 'cancelled' | 'closed' | null>(null);
+  const isCoop = info?.mode === 'coop';
 
   useEffect(() => {
     fetch('/api/info')
@@ -133,6 +134,33 @@ export function App() {
     [],
   );
 
+  const exportCurrentPng = useCallback(async (): Promise<string | null> => {
+    const api = excalidrawRef.current;
+    if (!api) return null;
+
+    const allElements = api.getSceneElements() as unknown as SyncElement[];
+    const visibleElements = allElements.filter((el) => !el.isDeleted);
+
+    if (visibleElements.length === 0) {
+      return createBlankNotePng(note.trim() || 'Empty canvas');
+    }
+
+    const blob = await exportToBlob({
+      elements: visibleElements as unknown as Parameters<typeof exportToBlob>[0]['elements'],
+      appState: {
+        exportWithDarkMode: false,
+        exportBackground: true,
+        viewBackgroundColor: '#ffffff',
+      },
+      files: api.getFiles(),
+      mimeType: 'image/png',
+      exportPadding: 24,
+    });
+    return blobToDataUrl(blob);
+  }, [note]);
+
+  const exportCurrentPngRef = useRef(exportCurrentPng);
+  exportCurrentPngRef.current = exportCurrentPng;
   // Connect WebSocket with automatic reconnect (for tablet sleep/wake)
   useEffect(() => {
     let closedByUnmount = false;
@@ -164,6 +192,30 @@ export function App() {
             setNote(msg.note);
           } else if (msg.type === 'peers:update') {
             setClientCount(msg.clientCount);
+          } else if (msg.type === 'export:request') {
+            void exportCurrentPngRef
+              .current()
+              .then((pngDataUrl) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  const reply: ClientWsMessage = {
+                    type: 'export:response',
+                    requestId: msg.requestId,
+                    pngDataUrl,
+                  };
+                  ws.send(JSON.stringify(reply));
+                }
+              })
+              .catch((err) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  const reply: ClientWsMessage = {
+                    type: 'export:response',
+                    requestId: msg.requestId,
+                    pngDataUrl: null,
+                    error: err instanceof Error ? err.message : 'Export failed',
+                  };
+                  ws.send(JSON.stringify(reply));
+                }
+              });
           } else if (msg.type === 'session:done') {
             setDoneStatus(msg.status);
           }
@@ -324,8 +376,19 @@ export function App() {
     }
   }, [doneStatus, submitting]);
 
-  // Global Cmd/Ctrl+Enter shortcut to submit
+  const handleCloseCoop = useCallback(async () => {
+    if (submitting || doneStatus) return;
+    setSubmitting(true);
+    try {
+      await fetch('/api/close', { method: 'POST' });
+    } finally {
+      setDoneStatus('closed');
+    }
+  }, [doneStatus, submitting]);
+
+  // Global Cmd/Ctrl+Enter shortcut to submit (oneshot mode only)
   useEffect(() => {
+    if (isCoop) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -334,7 +397,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSubmit]);
+  }, [handleSubmit, isCoop]);
 
   const setTool = (tool: 'text' | 'freedraw') => {
     excalidrawRef.current?.setActiveTool({ type: tool });
@@ -400,23 +463,36 @@ export function App() {
             E-Ink
           </button>
 
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void handleCancel()}
-            disabled={submitting}
-          >
-            Cancel
-          </button>
+          {isCoop ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleCloseCoop()}
+              disabled={submitting}
+            >
+              Close Session
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleCancel()}
+                disabled={submitting}
+              >
+                Cancel
+              </button>
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void handleSubmit()}
-            disabled={submitting}
-          >
-            {submitting ? 'Sending...' : 'Send to Agent (⌘↵)'}
-          </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleSubmit()}
+                disabled={submitting}
+              >
+                {submitting ? 'Sending...' : 'Send to Agent (⌘↵)'}
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -498,9 +574,13 @@ export function App() {
       {doneStatus && (
         <div className="done-overlay">
           <h2>
-            {doneStatus === 'submitted' ? 'Sketch sent to agent' : 'Sketch cancelled'}
+            {doneStatus === 'submitted'
+              ? 'Sketch sent to agent'
+              : doneStatus === 'closed'
+                ? 'Co-op session closed'
+                : 'Sketch cancelled'}
           </h2>
-          <p>You can close this tab and return to your terminal.</p>
+          <p>You can close this window and return to your terminal.</p>
         </div>
       )}
     </div>
