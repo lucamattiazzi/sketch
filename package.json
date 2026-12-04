@@ -1,0 +1,51 @@
+{
+  "name": "sketch-input",
+  "version": "0.1.0",
+  "description": "Harness-agnostic Excalidraw & pen input (Mac + live iPad/Boox WebSocket sync) for AI coding agents",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lucamattiazzi/sketch.git"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "sketch-input": "./dist/cli/index.js",
+    "harness-input": "./dist/cli/index.js"
+  },
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "build:server": "tsc -p tsconfig.server.json && chmod +x dist/cli/index.js",
+    "build": "vite build && tsc -p tsconfig.server.json && chmod +x dist/cli/index.js",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@excalidraw/excalidraw": "^0.18.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.5.14",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.5"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
